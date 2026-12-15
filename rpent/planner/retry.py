@@ -14,7 +14,7 @@
 
 """Retry rate-limited and transiently failing model requests.
 
-Parallel RPent tasks share one provider quota; Infini's Qwen endpoint answers
+Parallel RPent tasks share one provider quota; shared Qwen endpoints answer
 ``429 Service quota exceeded`` once a few tasks run together, and a single
 429 used to end the episode. The provider SDK's own retries back off for only
 a few seconds, shorter than a per-minute quota window, so this wrapper waits
@@ -24,17 +24,33 @@ Backoff time is excluded from the planner's active-time budget.
 ``RPENT_API_RETRIES`` (default 8, 0 disables), ``RPENT_API_RETRY_BASE_S``
 (default 5) and ``RPENT_API_RETRY_MAX_S`` (default 60) tune the policy.
 
-Infini's Qwen endpoint also sometimes returns a tool call with empty
-arguments (``read_text_file({})``), mostly when the reply opens with text.
-Once such a call is in the history the model repeats it, and after a few
-identical rounds Infini rejects the request with ``400 Repetitive tool calls
-detected``, which ended the episode. A non-streamed response whose tool call
-has empty arguments for a tool with required parameters is requested again,
-up to ``RPENT_EMPTY_TOOL_ARGS_RETRIES`` times (default 3, 0 disables).
+A gateway outage or dropped connection can also arrive without an HTTP status,
+inside a streamed response ("upstream_error: The service is temporarily
+unavailable", "server_error: Our servers are currently overloaded"), which
+Pydantic AI raises as a ``ModelAPIError``. Those whose message contains one of
+:data:`TRANSIENT_MESSAGES` are retried too: the streaming wrappers consume the
+whole stream inside ``request``, so nothing has reached the caller yet.
 
-Infini occasionally answers with ``finish_reason: ""``, which fails the Chat
-Completions schema and surfaces as ``UnexpectedModelBehavior: Invalid response
+Some OpenAI-compatible Qwen endpoints also occasionally return a tool call with
+empty arguments (``read_text_file({})``), mostly when the reply opens with text.
+Once such a call is in the history the model repeats it, and after a few
+identical rounds the gateway rejects the request with ``400 Repetitive tool calls
+detected``, which ended the episode. With ``RPENT_EMPTY_TOOL_ARGS_RETRIES=N``
+(default 3, 0 disables), a non-streamed response whose tool call has empty
+arguments for a tool with required parameters is requested again, up to N times.
+
+Some gateways occasionally answer with ``finish_reason: ""``, which fails the
+Chat Completions schema and surfaces as ``UnexpectedModelBehavior: Invalid response
 from openai chat completions endpoint``; it is retried like a 5xx.
+
+A Responses gateway occasionally ends a streamed reply with a
+``response.completed`` event whose response has no ``output``. Pydantic AI
+then fails with ``TypeError: 'NoneType' object is not iterable`` while reading
+it, which ended the episode. :mod:`rpent.planner.prompt_cache`, which streams
+every Responses request, raises such a completion as
+``UnexpectedModelBehavior`` starting with :data:`EMPTY_RESPONSE_PREFIX`, and it
+is retried like a 5xx. A completion with an empty ``output`` list and refused
+prompts (``invalid_prompt``) are returned or raised as before.
 """
 
 from __future__ import annotations
@@ -63,15 +79,17 @@ logger = get_logger("api_retry")
 
 #: Rate limiting plus transient gateway/server failures (529: Anthropic overloaded).
 RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504, 529})
-
-#: Error codes of a failed streamed response or dropped connection (no HTTP
-#: status), e.g. Sorux's ``server_error: Our servers are currently overloaded``.
-RETRYABLE_STREAM_CODES = (
+#: Message fragments (matched case-insensitively anywhere in the message) of
+#: transient failures that arrive without an HTTP status: a failed streamed
+#: response or a dropped connection.
+TRANSIENT_MESSAGES = (
     "server_error",
     "rate_limit_exceeded",
     "upstream_error",
     "stream_read_error",
-    "Connection error",
+    "connection error",
+    "temporarily unavailable",
+    "overloaded",
 )
 
 
@@ -96,6 +114,9 @@ def _empty_required_tool_call(
 
 #: A malformed provider response (schema validation failed), not a model bug.
 INVALID_RESPONSE_PREFIX = "Invalid response from openai chat completions endpoint"
+#: A streamed Responses reply that completed without ``output`` (raised by
+#: :mod:`rpent.planner.prompt_cache`), not a model bug.
+EMPTY_RESPONSE_PREFIX = "Empty response from openai responses endpoint"
 
 
 class RetryingModel(WrapperModel):
@@ -135,7 +156,7 @@ class RetryingModel(WrapperModel):
             self.model_name,
             f"HTTP {exc.status_code}"
             if isinstance(exc, ModelHTTPError)
-            else exc.message,
+            else f"{exc.message[:120]!r}",
             attempt + 1,
             self.retries,
             delay,
@@ -148,7 +169,8 @@ class RetryingModel(WrapperModel):
             return False
         if isinstance(exc, ModelHTTPError):
             return exc.status_code in RETRYABLE_STATUS
-        return exc.message.startswith(RETRYABLE_STREAM_CODES)
+        message = exc.message.lower()
+        return any(fragment in message for fragment in TRANSIENT_MESSAGES)
 
     async def request(
         self,
@@ -192,7 +214,7 @@ class RetryingModel(WrapperModel):
                 attempt += 1
             except UnexpectedModelBehavior as exc:
                 if attempt >= self.retries or not exc.message.startswith(
-                    INVALID_RESPONSE_PREFIX
+                    (INVALID_RESPONSE_PREFIX, EMPTY_RESPONSE_PREFIX)
                 ):
                     raise
                 await self._backoff(exc, attempt)
@@ -240,9 +262,10 @@ def retry_from_env(model: Model) -> Model:
 
 
 def unwrap_retry(model: Model) -> Model:
-    """Return the provider model under retry and prompt-cache wrappers."""
+    """Return the provider model under retry, prompt-cache and tool-argument repair wrappers."""
     from rpent.planner.prompt_cache import PromptCacheModel
+    from rpent.planner.tool_args import ToolArgsRepairModel
 
-    while isinstance(model, (RetryingModel, PromptCacheModel)):
+    while isinstance(model, (RetryingModel, PromptCacheModel, ToolArgsRepairModel)):
         model = model.wrapped
     return model

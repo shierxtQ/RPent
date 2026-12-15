@@ -59,7 +59,7 @@ from rpent.dashboard.events import (
 from rpent.dashboard.interaction import DashboardInteractionPort, DashboardMessage
 from rpent.dashboard.planner_control import DashboardPlannerControl
 from rpent.planner.base import REASONING_EFFORTS, PlannerResult
-from rpent.planner.timing import ActiveClock, run_with_active_timeout
+from rpent.planner.timing import ActiveClock, WallCapReached, run_with_active_timeout
 from rpent.session import EnvState
 from rpent.tools.toolkit import Toolkit
 from rpent.utils.logging import get_logger
@@ -72,11 +72,43 @@ _ARGS_LOG_LIMIT = 250
 _TOOL_LOG_LIMIT = 350
 #: Cap on cumulative decoded image bytes kept in the resent request history.
 #: ``RPENT_MAX_HISTORY_IMAGE_MIB`` overrides it; ``0`` keeps every image.
+#: ``RPENT_MAX_HISTORY_IMAGES`` (optional, unset by default) also caps how many
+#: images the history keeps, newest first: some gateways reject a request above
+#: a number of images however small they are.
+#: ``RPENT_HISTORY_IMAGE_BLOCK`` (optional, unset by default) drops old images a
+#: block at a time instead of one per new image. The sliding budget replaces
+#: the oldest kept image on every new frame, which rewrites an early message
+#: of every request: a server-side prompt cache then misses from that message
+#: on, and an on-device model re-reads the rest of the history on each turn.
+#: With a block of N the set of omitted images changes once per N new frames
+#: and the history is append-only in between.
 _MAX_HISTORY_IMAGE_BYTES = 4 * 1024 * 1024
 
 #: Always retain at least this many of the most recent images, even if a single
 #: frame exceeds the byte budget, so the model never loses its current view.
 _MIN_RECENT_IMAGES = 2
+
+#: Sent when a non-interactive run's reply had no tool call and
+#: RPENT_CONTINUE_NOTES allows another note (see ``_continue_notes``).
+_CONTINUE_NOTE = (
+    "[harness] Your last reply had no tool call, so nothing was executed and the "
+    "episode is still running. Continue with your next tool call, or call finish "
+    "when the task is done or cannot be completed."
+)
+
+
+def _continue_notes() -> int:
+    """How many replies without a tool call a non-interactive run may survive.
+
+    RPENT_CONTINUE_NOTES (default 0: the first such reply ends the run). Qwen
+    workers sometimes answer with only a label such as
+    ``[senior planner guidance]``; each allowed note resumes the same
+    conversation with :data:`_CONTINUE_NOTE` instead of ending the episode.
+    """
+    try:
+        return max(0, int(os.environ.get("RPENT_CONTINUE_NOTES", "0")))
+    except ValueError:
+        return 0
 
 
 class ApiAgentLoop:
@@ -101,6 +133,16 @@ class ApiAgentLoop:
         if reasoning_effort not in REASONING_EFFORTS:
             raise ValueError(f"unsupported reasoning effort: {reasoning_effort}")
         self._reasoning_effort = reasoning_effort
+        if (limit := _history_image_limit()) is not None:
+            logger.info(
+                "history images: at most %d per request (RPENT_MAX_HISTORY_IMAGES)",
+                limit,
+            )
+        if (block := _history_image_block()) is not None:
+            logger.info(
+                "history images: block window of %d (RPENT_HISTORY_IMAGE_BLOCK)",
+                block,
+            )
 
     def solve(
         self,
@@ -151,6 +193,16 @@ class ApiAgentLoop:
                 messages=[{"role": "user", "content": user_message}],
                 stats=clock.stats(),
                 error=f"API planner timed out after {self._timeout_s}s",
+            )
+        except (
+            WallCapReached
+        ) as exc:  # the Qwen API-wait rule's safety net (RPENT_QWEN_WAIT=1)
+            toolkit.cancel_active_and_wait()
+            return PlannerResult(
+                finish_result=None,
+                messages=[{"role": "user", "content": user_message}],
+                stats=clock.stats(),
+                error=str(exc),
             )
 
     async def _solve(
@@ -215,15 +267,20 @@ class ApiAgentLoop:
 
         seed = user_message
         history: list[ModelMessage] | None = None
+        notes_left = 0 if interactive else _continue_notes()
+        # Usage of the runs a continue note resumed, so the totals cover them.
+        carried_usage: RunUsage | None = None
         try:
             while True:
                 run_turns = 0
+                ended_without_tool_call = False
                 # request_limit overrides pydantic-ai's default (50) so the
                 # manual max_turns break below is what bounds each run.
                 async with agent.iter(
                     seed,
                     message_history=history,
                     usage_limits=UsageLimits(request_limit=max_turns + 1),
+                    usage=carried_usage,
                 ) as run:
                     async for node in run:
                         if interactive and _inject_pending(run):
@@ -250,10 +307,16 @@ class ApiAgentLoop:
                                 )
                                 break
                         elif Agent.is_end_node(node):
+                            ended_without_tool_call = True
                             if interactive:
                                 logger.info(
                                     "model ended turn without a tool call "
                                     "— awaiting your input."
+                                )
+                            elif notes_left > 0:
+                                logger.info(
+                                    "model ended turn without a tool call; "
+                                    "continuing with a harness note."
                                 )
                             else:
                                 logger.info(
@@ -264,6 +327,19 @@ class ApiAgentLoop:
                     usage = run.usage
                     if interactive:
                         history = run.all_messages()
+
+                if (
+                    ended_without_tool_call
+                    and notes_left > 0
+                    and observer.finish_result is None
+                    and observer.turns < max_turns
+                ):
+                    notes_left -= 1
+                    history = run.all_messages()
+                    carried_usage = usage
+                    seed = _CONTINUE_NOTE
+                    messages.append({"role": "user", "content": seed})
+                    continue
 
                 # finish, quit, non-interactive, or the cumulative turn budget is
                 # spent => end the whole session so max_turns is enforced across
@@ -349,6 +425,9 @@ class ApiAgentLoop:
             )
         except asyncio.TimeoutError:
             error = f"API planner timed out after {self._timeout_s}s"
+            control.end()
+        except WallCapReached as exc:
+            error = str(exc)
             control.end()
         except Exception as exc:
             error = _api_error_text(exc, no_images=self._no_images)
@@ -645,9 +724,14 @@ class _ApiDashboardSession:
 def _build_model_settings(
     model: Model, max_tokens: int, reasoning_effort: str | None = None
 ) -> ModelSettings:
-    """Build model settings, enabling prompt caching for Anthropic models."""
+    """Build model settings, enabling prompt caching for Anthropic models.
+
+    ``RPENT_SEND_REASONING_IDS=0`` (optional) stops OpenAI Responses requests
+    from sending back the ids of earlier reasoning, text and function-call
+    items, as the escalation senior's requests do.
+    """
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
-    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 
     from rpent.planner.retry import unwrap_retry
 
@@ -668,6 +752,13 @@ def _build_model_settings(
         and "qwen" in model.model_name.lower()
     ):
         settings["extra_body"] = {"enable_thinking": False}
+    if os.environ.get("RPENT_SEND_REASONING_IDS") == "0" and isinstance(
+        model, OpenAIResponsesModel
+    ):
+        settings["openai_send_reasoning_ids"] = False
+        logger.info(
+            "earlier response item ids are not sent back (RPENT_SEND_REASONING_IDS=0)"
+        )
     return settings
 
 
@@ -678,6 +769,51 @@ def _history_image_budget() -> int | None:
         return _MAX_HISTORY_IMAGE_BYTES
     mib = float(raw)
     return None if mib <= 0 else int(mib * 1024 * 1024)
+
+
+def _history_image_limit() -> int | None:
+    """History image count cap (``RPENT_MAX_HISTORY_IMAGES``); ``None`` sets no cap."""
+    raw = os.environ.get("RPENT_MAX_HISTORY_IMAGES")
+    if raw is None or not raw.strip():
+        return None
+    count = int(raw)
+    return None if count <= 0 else count
+
+
+def _history_image_block() -> int | None:
+    """Images dropped per step of the block window (``RPENT_HISTORY_IMAGE_BLOCK``); ``None`` = sliding."""
+    raw = os.environ.get("RPENT_HISTORY_IMAGE_BLOCK")
+    if raw is None or not raw.strip():
+        return None
+    block = int(raw)
+    return None if block <= 1 else block
+
+
+def _block_dropped(
+    sizes: list[int], budget: int | None, limit: int | None, block: int
+) -> int:
+    """How many of the oldest images a block window omits.
+
+    The smallest count whose remaining newest images fit the byte budget and
+    the count cap, rounded up to a multiple of ``block``. Appending an image
+    never lowers it, so the omitted set only grows, a block at a time.
+    """
+    count = len(sizes)
+    floor = min(
+        count, _MIN_RECENT_IMAGES if limit is None else min(limit, _MIN_RECENT_IMAGES)
+    )
+    needed = 0
+    while needed < count:
+        kept = sizes[needed:]
+        over_budget = budget is not None and len(kept) > floor and sum(kept) > budget
+        over_limit = limit is not None and len(kept) > limit
+        if not over_budget and not over_limit:
+            break
+        needed += 1
+    if needed == 0:
+        return 0
+    hard_cap = count - floor if limit is None else max(count - floor, count - limit)
+    return max(needed, min(block * -(-needed // block), hard_cap))
 
 
 def _prune_history_images(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -697,16 +833,25 @@ def _prune_history_images(messages: list[ModelMessage]) -> list[ModelMessage]:
                     located.append((mi, pi, ii, len(item.data)))
 
     budget = _history_image_budget()
-    if not located or budget is None:
+    limit = _history_image_limit()
+    if not located or (budget is None and limit is None):
         return messages
 
-    # Walk newest -> oldest, keeping images while under the byte budget.
     keep: set[tuple[int, int, int]] = set()
-    total = 0
-    for rank, (mi, pi, ii, nbytes) in enumerate(reversed(located)):
-        if rank < _MIN_RECENT_IMAGES or total + nbytes <= budget:
-            keep.add((mi, pi, ii))
-            total += nbytes
+    block = _history_image_block()
+    if block is not None:
+        dropped = _block_dropped([n for *_, n in located], budget, limit, block)
+        keep = {(mi, pi, ii) for mi, pi, ii, _ in located[dropped:]}
+    else:
+        # Walk newest -> oldest, keeping images while under the byte budget; the
+        # count cap, when set, is a hard limit (also below _MIN_RECENT_IMAGES).
+        total = 0
+        for rank, (mi, pi, ii, nbytes) in enumerate(reversed(located)):
+            if limit is not None and len(keep) >= limit:
+                break
+            if budget is None or rank < _MIN_RECENT_IMAGES or total + nbytes <= budget:
+                keep.add((mi, pi, ii))
+                total += nbytes
 
     if len(keep) == len(located):
         return messages

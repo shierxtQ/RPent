@@ -158,6 +158,41 @@ def test_retry_backoff_is_excluded_from_active_timeout() -> None:
     assert ActiveClock(toolkit=object()).retry_wait_s() == 0
 
 
+def _raising(errors: list[Exception]):
+    calls = {"n": 0}
+
+    def model(messages: list[Any], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        calls["n"] += 1
+        if errors:
+            raise errors.pop(0)
+        return ModelResponse(parts=[TextPart("ok")])
+
+    return model, calls
+
+
+def test_streamed_gateway_outage_without_status_is_retried() -> None:
+    outage = ModelAPIError(
+        "gpt-6-astra",
+        "upstream_error: The service is temporarily unavailable. Please retry later.",
+    )
+    function, calls = _raising([outage, outage])
+    model = RetryingModel(FunctionModel(function), retries=3, base_s=0)
+
+    assert _request(model).parts[0].content == "ok"
+    assert calls["n"] == 3
+    assert model.retry_count == 2
+
+
+def test_other_status_less_errors_are_not_retried() -> None:
+    function, calls = _raising([ModelAPIError("gpt-6-astra", "invalid tool schema")])
+    model = RetryingModel(FunctionModel(function), retries=3, base_s=0)
+
+    with pytest.raises(ModelAPIError):
+        _request(model)
+    assert calls["n"] == 1
+
+
 READ_TOOL = ToolDefinition(
     name="read_text_file",
     parameters_json_schema={
@@ -172,7 +207,7 @@ READ_TOOL = ToolDefinition(
 def test_empty_arguments_for_a_required_tool_are_requested_again(
     retries: int, expected_calls: int
 ) -> None:
-    # Infini's Qwen sometimes returns read_text_file({}) after opening text.
+    # Some OpenAI-compatible Qwen servers return read_text_file({}) after opening text.
     replies = [{}, "", {"path": "MEMORY.md"}]
     calls = {"n": 0}
 
@@ -224,7 +259,7 @@ def test_empty_arguments_for_a_tool_without_required_params_are_kept() -> None:
 
 
 def test_malformed_chat_response_is_retried_but_other_model_errors_are_not() -> None:
-    # Infini sometimes returns finish_reason "" which fails schema validation.
+    # Some gateways return finish_reason "" which fails schema validation.
     errors = [
         UnexpectedModelBehavior(
             "Invalid response from openai chat completions endpoint: "
@@ -245,3 +280,77 @@ def test_malformed_chat_response_is_retried_but_other_model_errors_are_not() -> 
         _request(model)
     assert calls["n"] == 2
     assert model.retry_count == 1
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "rate_limit_exceeded: Rate limit reached for requests",
+        "stream_read_error",
+        "Connection error.",
+        "Error in stream: the service is temporarily unavailable",
+        "The upstream is overloaded, please retry",
+    ],
+)
+def test_status_less_transient_errors_are_retried(message: str) -> None:
+    function, calls = _raising([ModelAPIError("gpt-6-astra", message)])
+    model = RetryingModel(FunctionModel(function), retries=3, base_s=0)
+
+    assert _request(model).parts[0].content == "ok"
+    assert calls["n"] == 2
+
+
+def test_empty_arguments_retry_default_and_env_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RPENT_API_RETRIES", raising=False)
+    monkeypatch.delenv("RPENT_EMPTY_TOOL_ARGS_RETRIES", raising=False)
+    calls = {"n": 0}
+
+    def function(messages: list[Any], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        calls["n"] += 1
+        return ModelResponse(parts=[ToolCallPart("read_text_file", {})])
+
+    params = ModelRequestParameters(function_tools=[READ_TOOL])
+    asyncio.run(retry_from_env(FunctionModel(function)).request(MESSAGES, None, params))
+    assert calls["n"] == 1 + 3
+
+    monkeypatch.setenv("RPENT_EMPTY_TOOL_ARGS_RETRIES", "0")
+    asyncio.run(retry_from_env(FunctionModel(function)).request(MESSAGES, None, params))
+    assert calls["n"] == 4 + 1
+
+    monkeypatch.setenv("RPENT_EMPTY_TOOL_ARGS_RETRIES", "2")
+    asyncio.run(retry_from_env(FunctionModel(function)).request(MESSAGES, None, params))
+    assert calls["n"] == 5 + 3
+
+
+def test_invalid_argument_json_is_left_for_the_repair_wrapper() -> None:
+    # Leading-zero numbers make the arguments invalid JSON, not empty: the
+    # response is not re-requested and the repair wrapper fixes it.
+    from rpent.planner.tool_args import ToolArgsRepairModel
+
+    calls = {"n": 0}
+
+    def function(messages: list[Any], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        calls["n"] += 1
+        return ModelResponse(parts=[ToolCallPart("move_to", '{"z": 00.003}')])
+
+    move = ToolDefinition(
+        name="move_to",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {"z": {"type": "number"}},
+            "required": ["z"],
+        },
+    )
+    model = ToolArgsRepairModel(
+        RetryingModel(FunctionModel(function), retries=0, empty_args_retries=3)
+    )
+    response = asyncio.run(
+        model.request(MESSAGES, None, ModelRequestParameters(function_tools=[move]))
+    )
+
+    assert calls["n"] == 1
+    assert response.parts[0].args_as_dict() == {"z": 0.003}
