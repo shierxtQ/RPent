@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from rpent.evaluation import RunFinalizationContext, write_json_atomic
+from rpent.planner.timing import WALL_CAP_MARKER
 
 RESULT_SCHEMA_VERSION = "1.1"
 TARGET50_MANIFEST = Path(__file__).with_name("target50_v2.json")
@@ -41,10 +42,17 @@ def _target50_identity(
 
 
 def _termination_reason(agent_error: str | None, success: bool) -> str:
-    """Classify completion without persisting provider error details."""
+    """Classify completion without persisting provider error details.
+
+    ``wall_cap``: the planner stopped at the wall-clock safety net of the Qwen
+    API-wait rule (``RPENT_QWEN_WAIT=1``, :mod:`rpent.planner.timing`); like a
+    planner timeout it is a valid failure, never an infrastructure error.
+    """
     if success or not agent_error:
         return "completed"
     lowered = agent_error.lower()
+    if WALL_CAP_MARKER in lowered:
+        return "wall_cap"
     if "timed out" in lowered and (
         "planner" in lowered or "agent sdk" in lowered or "codex sdk" in lowered
     ):

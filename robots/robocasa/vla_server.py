@@ -184,9 +184,26 @@ def main():
             )
         os.environ["CUDA_VISIBLE_DEVICES"] = str(args.cuda_device)
 
+    # Measurement switches (rpent/utils/sys_meas.py); all unset: the base code path.
+    sys_switches = any(
+        os.environ.get(k)
+        for k in (
+            "SYS_VLA_TIMING",
+            "SYS_VLA_SEED",
+            "SYS_VLA_MEM_FRACTION",
+            "SYS_VLA_FIFO",
+            "SYS_VLA_QUEUE_EXCLUDE",
+        )
+    )
+    if sys_switches:
+        from rpent.utils import sys_meas
+
+        sys_meas.apply_vla_mem_fraction()  # before the model loads
     facade = RoboCasaVLAFacade(
         args.model_path, session_timeout_s=args.session_timeout_s
     )
+    if sys_switches:
+        sys_meas.attach_vla_server(facade, port=args.port)
     facade.serve(
         transport=args.transport,
         host=args.host,

@@ -20,6 +20,7 @@ RoboCasa primitives (``move_to``, ``rldx_skill``, ``release``, ...) on top.
 
 from __future__ import annotations
 
+import os
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -38,6 +39,13 @@ logger = get_logger("robocasa_toolkit")
 
 class RoboCasaToolkit(Toolkit):
     """Toolkit for the RoboCasa robot."""
+
+    # One rldx_skill / rldx_arm call runs RLDX until env success or
+    # RLDX_MAX_CHUNKS chunks (Target50: 40 chunks, settle patience 999, about
+    # 100s on a Jetson Orin), so the generic 50s cap would stop every skill
+    # halfway. The cell's planner timeout bounds the run instead;
+    # RPENT_TOOL_TIMEOUT_S still overrides this default.
+    default_tool_time_limit_s = 0.0
 
     def __init__(
         self,
@@ -196,7 +204,10 @@ class RoboCasaToolkit(Toolkit):
         # sampling and immediately discarding a second episode in exploration.
         if self._mode == "evaluation":
             primitives.reset()
-        primitives.start_recording()
+        if self._episode_video_enabled():
+            primitives.start_recording()
+        else:
+            logger.info("episode video recording disabled (RPENT_EPISODE_VIDEO=0)")
         self._action_frame_cursor = primitives.recorded_frame_count()
         record = robocasa_tools.dump_state(primitives, self._state, log=None)
         try:
@@ -210,6 +221,17 @@ class RoboCasaToolkit(Toolkit):
         self._primitives = primitives
         self._publish_step(record)
 
+    def _episode_video_enabled(self) -> bool:
+        """Whether per-step ``agentview`` recording for ``episode.mp4`` is active.
+
+        Always enabled when the dashboard sink is active (action clips require it).
+        Otherwise opt-out via ``RPENT_EPISODE_VIDEO=0`` (default enabled).
+        """
+        if self._dashboard_events.enabled:
+            return True
+        raw = os.environ.get("RPENT_EPISODE_VIDEO", "1").strip().lower()
+        return raw not in ("0", "false", "no", "off")
+
     def close(self) -> None:
         """Flush the agent-side video buffer through ``EnvState``."""
         try:
@@ -218,6 +240,29 @@ class RoboCasaToolkit(Toolkit):
                 self._state.save("episode.mp4", frames, step=None, fps=20)
         except Exception as e:
             logger.warning("failed to save episode video: %s", e)
+
+    def excluded_wait_s(self) -> float:
+        """Base: 0.0 (no shared-resource wait is excluded). Measurement switch SYS_VLA_QUEUE_EXCLUDE=1
+        (rpent/utils/sys_meas.py): this process's server-reported RLDX queue wait, excluded from the planner
+        budget and the tool limit as the LIBERO toolkit excludes its perception queue (robots/libero/toolkit.py:203).
+        """
+        if os.environ.get("SYS_VLA_QUEUE_EXCLUDE"):
+            from rpent.utils import sys_meas
+
+            if sys_meas.queue_exclude_enabled():
+                return sys_meas.vla_queue_wait_s()
+        return super().excluded_wait_s()
+
+    def resource_timing(self) -> dict[str, Any]:
+        """Base: {}. With SYS_VLA_QUEUE_EXCLUDE=1 or SYS_VLA_CLIENT_LOG=1: this process's VLA request totals."""
+        if os.environ.get("SYS_VLA_QUEUE_EXCLUDE") or os.environ.get(
+            "SYS_VLA_CLIENT_LOG"
+        ):
+            from rpent.utils import sys_meas
+
+            if sys_meas.client_timing_enabled():
+                return {"vla": sys_meas.vla_client_totals()}
+        return super().resource_timing()
 
     def solved(self) -> bool:
         """Return the success value from the final recorded environment state."""

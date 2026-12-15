@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from datetime import datetime
 from functools import partial
@@ -25,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from robots.robocasa.eval.result import finalize_cell_result
 from robots.robocasa.memory import (
+    RoboCasaExplorationMemoryManager,
     RoboCasaMemoryManager,
     TaskMemory,
     memory_from_variables,
@@ -35,7 +37,6 @@ from robots.robocasa.prompt_bundle import (
 )
 from rpent.dashboard.events import DashboardEventSink
 from rpent.dashboard.spec import DashboardSpec
-from rpent.memory import MemoryManager
 from rpent.robots.prompt_bundle import PromptBundle
 from rpent.robots.robot_spec import RobotSpec, RunConfig
 from rpent.robots.runtime import try_spawn_server, try_wait_server
@@ -172,8 +173,10 @@ def get_toolkit(
     from robots.robocasa.toolkit import RoboCasaToolkit
 
     if mode == "exploration":
-        memory = MemoryManager(
-            root=config.prompt_vars.get("memory_dir") or get_memory_dir("robocasa"),
+        memory = RoboCasaExplorationMemoryManager(
+            config.prompt_vars.get("memory_dir") or get_memory_dir("robocasa"),
+            task_name=str(config.task_desc["task_name"]),
+            split=str(config.task_desc["split"]),
             memory_access="inbox_write",
             inbox_cell_tag=config.recipe_tag,
         )
@@ -403,8 +406,27 @@ def _spawn_vla_server(
             log_path=str(Path(output_dir) / "vla_server.log"),
         )
         daemon.start()
+        if _sys_vla_client():
+            from rpent.utils import sys_meas
+
+            return daemon, sys_meas.vla_rpc_client(f"http://{host}:{port}", output_dir)
         return daemon, HttpRpcClient(f"http://{host}:{port}", enable_sessions=True)
+    if _sys_vla_client():
+        from rpent.utils import sys_meas
+
+        return None, sys_meas.vla_rpc_client(args.vla_endpoint, output_dir)
     return None, make_rpc_client(args.vla_endpoint, enable_sessions=True)
+
+
+def _sys_vla_client() -> bool:
+    """Measurement switches SYS_VLA_QUEUE_EXCLUDE / SYS_VLA_CLIENT_LOG (rpent/utils/sys_meas.py); unset: False."""
+    if not (
+        os.environ.get("SYS_VLA_QUEUE_EXCLUDE") or os.environ.get("SYS_VLA_CLIENT_LOG")
+    ):
+        return False
+    from rpent.utils import sys_meas
+
+    return sys_meas.client_timing_enabled()
 
 
 def _init_runtime(

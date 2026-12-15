@@ -34,6 +34,27 @@ from rpent.utils.logging import get_logger
 
 logger = get_logger("rldx_skill")
 
+# Sentinel placed in ``self._hist`` for sim steps whose camera frames are
+# guaranteed not to be read by ``_build_obs`` when lazy rendering is active.
+_SKIPPED_FRAME = object()
+
+
+def _lazy_render_requested() -> bool:
+    """Return True when lazy camera rendering is explicitly opted in via env."""
+    raw = os.environ.get("RPENT_RLDX_LAZY_RENDER", "0").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _action_steps_pinned() -> bool:
+    """Return True when the launcher pins ``RLDX_ACTION_STEPS_PER_CHUNK``."""
+    raw = os.environ.get("RLDX_ACTION_STEPS_PER_CHUNK", "").strip()
+    if not raw:
+        return False
+    try:
+        return int(raw) >= 1
+    except ValueError:
+        return False
+
 
 class RLDXSkill:
     def __init__(
@@ -45,9 +66,10 @@ class RLDXSkill:
             check_cancelled  # optional cancellation checkpoint callback
         )
         self._vdi = None  # video delta indices, e.g. [-6,-4,-2,0]
-        self._hist = None  # deque of raw frame dicts
+        self._hist = None  # deque of raw frame dicts (or _SKIPPED_FRAME sentinels)
         self._unmap = None  # lazy: eval's PandaOmronKeyConverter.unmap_action
         self._last_prompt = None
+        self._needs_reseed = False  # set if a chunk aborts mid-step-loop
         # OPTIONAL per-sim-step video capture. OFF by default (env RLDX_VIDEO_DIR unset):
         # the VLA rollout is closed-loop over 100s of sim-steps but the primitives only dump
         # single frames at command boundaries, so the actual motion is never recorded.
@@ -57,6 +79,7 @@ class RLDXSkill:
         self._video_fps = int(os.environ.get("RLDX_VIDEO_FPS", "20"))
         self._video_idx = 0  # cmd counter for cmd_NN.mp4 naming
         self._frames = None  # list of HxWx3 uint8 for the current run() call
+        self._lazy_render = False  # resolved once in _load()
 
     def _load(self):
         if self._vdi is not None:
@@ -64,9 +87,18 @@ class RLDXSkill:
         mod = self._vla_client.get_modality_config()
         self._vdi = np.asarray(mod["video_delta_indices"])
         self._hist = deque(maxlen=mod["hist_maxlen"])
+        # Opt-in lazy rendering skips camera renders on sim steps that _build_obs
+        # never indexes (e.g. steps 0,2,4,6 for vdi=[-6,-4,-2,0] at 8 steps/chunk).
+        # Require both no video capture and pinned RLDX_ACTION_STEPS_PER_CHUNK so a
+        # later same-prompt call cannot switch to an odd/shorter step count.
+        self._lazy_render = (
+            _lazy_render_requested()
+            and self._video_dir is None
+            and _action_steps_pinned()
+        )
         print(
             f"[rldx_skill] modality loaded via RPC; video_delta_indices={self._vdi.tolist()} "
-            f"hist_maxlen={self._hist.maxlen}",
+            f"hist_maxlen={self._hist.maxlen} lazy_render={int(self._lazy_render)}",
             flush=True,
         )
 
@@ -162,6 +194,11 @@ class RLDXSkill:
         idx = [len(buf) + (int(d) - 1) for d in self._vdi]  # vdi-1 offset from end
         idx = [max(0, min(len(buf) - 1, k)) for k in idx]
         cur = buf[-1]  # state/annotation = current
+        if cur is _SKIPPED_FRAME or any(buf[j] is _SKIPPED_FRAME for j in idx):
+            raise RuntimeError(
+                "RLDXSkill._build_obs indexed a skipped frame in _hist "
+                f"(idx={idx}, len={len(buf)}, vdi={self._vdi.tolist()})"
+            )
         obs = {}
         for k, v in cur.items():
             if k.startswith("video."):
@@ -172,6 +209,41 @@ class RLDXSkill:
             else:
                 obs[k] = [task_text]  # (1,) annotation
         return obs
+
+    def _plan_chunk_renders(self, steps_to_run: int) -> set[int] | None:
+        """Return the set of 0-based step indices to render, or None for all steps.
+
+        Validates BEFORE the first env.step of a chunk that stepping
+        ``steps_to_run`` times cannot expose any ``_SKIPPED_FRAME`` sentinel
+        already in ``self._hist`` on the next ``_build_obs`` call.
+        """
+        offsets = [int(d) - 1 for d in self._vdi]
+        buf = list(self._hist)
+        if buf and any(f is _SKIPPED_FRAME for f in buf):
+            # Check every vdi slot that would still point into the pre-chunk
+            # history after appending ``steps_to_run`` new entries.
+            for o in offsets:
+                shifted = o + steps_to_run
+                if shifted < 0:
+                    pos = max(0, len(buf) + shifted)
+                    if buf[pos] is _SKIPPED_FRAME:
+                        raise RuntimeError(
+                            "RLDXSkill chunk of "
+                            f"{steps_to_run} steps would expose a skipped frame at "
+                            f"history offset {shifted} (vdi={self._vdi.tolist()}); "
+                            "reseed history or disable RPENT_RLDX_LAZY_RENDER"
+                        )
+        if not self._lazy_render or self._video_dir is not None or steps_to_run <= 0:
+            return None
+        if not all(o <= -1 for o in offsets):
+            return None
+        max_lookback = max((-o for o in offsets), default=1)
+        if steps_to_run < max_lookback:
+            return None
+        needed = {steps_to_run + o for o in offsets} | {steps_to_run - 1}
+        if len(needed) >= steps_to_run:
+            return None
+        return needed
 
     def _build_env_action(
         self, eef_pos, eef_rot, gripper_close, base_motion, control_mode
@@ -253,8 +325,9 @@ class RLDXSkill:
         # Reseed the per-sim-step history with the current frame on a new instruction or
         # the first call ever; same-prompt retries KEEP the continuous history (matches
         # the eval, which never switches instruction and never re-seeds mid-episode).
-        if new_task or not self._hist:
+        if new_task or not self._hist or self._needs_reseed:
             self._seed_hist(prompt)
+            self._needs_reseed = False
         fresh = new_task
         base0 = np.asarray(self.env.current_raw_obs["robot0_base_pos"], np.float64)[
             :2
@@ -278,39 +351,51 @@ class RLDXSkill:
             actions = self._vla_client.predict(obs, options)
             # gym Dict -> native flat 12-d [eef_pos(3),eef_rot(3),gripper(1),base(4),mode(1)]
             horizon = actions["action.gripper_close"].shape[1]
-            for step in range(min(n_action_steps, horizon)):
-                base_motion = np.asarray(actions["action.base_motion"])[0, step]
-                if base_clip is not None:
-                    # rldx_arm only: clamp base velocities so the VLA micro-aligns but
-                    # can't drive off (eval/rldx_skill pass base_clip=None = full motion).
-                    base_motion = np.clip(base_motion, -base_clip, base_clip)
-                # Build the action through the EVAL's own conversion (binarizes gripper +
-                # control_mode); identical to how the policy is evaluated. See _build_env_action.
-                last_cmd_close = (
-                    float(
-                        np.asarray(actions["action.gripper_close"])[0, step].reshape(
-                            -1
-                        )[0]
+            steps_to_run = min(n_action_steps, horizon)
+            needed_steps = self._plan_chunk_renders(steps_to_run)
+            try:
+                for step in range(steps_to_run):
+                    base_motion = np.asarray(actions["action.base_motion"])[0, step]
+                    if base_clip is not None:
+                        # rldx_arm only: clamp base velocities so the VLA micro-aligns but
+                        # can't drive off (eval/rldx_skill pass base_clip=None = full motion).
+                        base_motion = np.clip(base_motion, -base_clip, base_clip)
+                    # Build the action through the EVAL's own conversion (binarizes gripper +
+                    # control_mode); identical to how the policy is evaluated. See _build_env_action.
+                    last_cmd_close = (
+                        float(
+                            np.asarray(actions["action.gripper_close"])[
+                                0, step
+                            ].reshape(-1)[0]
+                        )
+                        >= 0.5
                     )
-                    >= 0.5
-                )
-                a = self._build_env_action(
-                    np.asarray(actions["action.end_effector_position"])[0, step],
-                    np.asarray(actions["action.end_effector_rotation"])[0, step],
-                    np.asarray(actions["action.gripper_close"])[0, step],
-                    base_motion,
-                    np.asarray(actions["action.control_mode"])[0, step],
-                )
-                if self._check_cancelled is not None:
-                    self._check_cancelled()
-                self.env.step(a)
-                if recording:
-                    record_frame()
-                applied += 1
-                self._record_frame(
-                    prompt
-                )  # PER-SIM-STEP history (matches eval cadence)
-                self._capture_video_frame()  # OPTIONAL video (no-op if RLDX_VIDEO_DIR unset)
+                    a = self._build_env_action(
+                        np.asarray(actions["action.end_effector_position"])[0, step],
+                        np.asarray(actions["action.end_effector_rotation"])[0, step],
+                        np.asarray(actions["action.gripper_close"])[0, step],
+                        base_motion,
+                        np.asarray(actions["action.control_mode"])[0, step],
+                    )
+                    if self._check_cancelled is not None:
+                        self._check_cancelled()
+                    self.env.step(a)
+                    if recording:
+                        record_frame()
+                    applied += 1
+                    if needed_steps is None or step in needed_steps:
+                        self._record_frame(
+                            prompt
+                        )  # PER-SIM-STEP history (matches eval cadence)
+                        self._capture_video_frame()  # OPTIONAL video (no-op if RLDX_VIDEO_DIR unset)
+                    else:
+                        self._hist.append(_SKIPPED_FRAME)
+            except BaseException:
+                # A cancellation or step-RPC failure mid-chunk leaves a partial
+                # chunk whose history may contain _SKIPPED_FRAME sentinels; force
+                # a clean reseed on the next call even if the prompt is unchanged.
+                self._needs_reseed = True
+                raise
             # ROBUST grasp check once per chunk (direction-agnostic; see _grasp_contact)
             g_now, g_obj = self._grasp_contact()
             if g_now:
@@ -386,5 +471,6 @@ class RLDXSkill:
                     exc_info=True,
                 )
         self._last_prompt = None  # post-reset: next call is a fresh task
+        self._needs_reseed = False
         if self._hist is not None:
             self._hist.clear()

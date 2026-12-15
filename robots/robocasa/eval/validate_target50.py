@@ -92,6 +92,7 @@ def validate_results(
                 if result.get("termination_reason") not in {
                     "completed",
                     "planner_timeout",
+                    "wall_cap",
                 }:
                     errors.append(f"{relative}: invalid termination_reason")
 

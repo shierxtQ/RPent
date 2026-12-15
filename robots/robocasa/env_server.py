@@ -117,6 +117,13 @@ class RoboCasaEnvFacade(MainThreadServeMixin, BaseEnvFacade):
             seed=seed,
             **_split_kwargs(split),
         )
+        if os.environ.get(
+            "SYS_COUNTER_FIX"
+        ):  # measurement switch (rpent/utils/sys_meas.py); unset: base code
+            from rpent.utils import sys_meas
+
+            if sys_meas.counter_fix_enabled():
+                logger.info("%s", sys_meas.apply_counter_fix())
         self.env = robosuite.make(**env_kwargs)
         self._meta = {
             "task_name": self.task_name,
@@ -410,21 +417,29 @@ def main():
         #   - MuJoCo render device <- MUJOCO_EGL_DEVICE_ID (configure_egl_device)
         #   - torch default device  <- torch.cuda.set_device(N)
         prev = os.environ.get("CUDA_VISIBLE_DEVICES")
-        if prev is not None:
-            logger.warning(
-                "CUDA_VISIBLE_DEVICES=%s is set; clearing it and pinning via "
-                "MUJOCO_EGL_DEVICE_ID + torch.cuda.set_device(--cuda-device=%s) "
-                "instead (robosuite's CVD assertion is incompatible with EGL<->CUDA mapping)",
-                prev,
-                args.cuda_device,
-            )
-            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-        from rpent.utils.egl import configure_egl_device
+        if prev == "":
+            # Caller explicitly hid all CUDA devices (e.g. CPU llvmpipe
+            # rendering): keep CUDA_VISIBLE_DEVICES="" and skip importing torch
+            # / creating a CUDA context (~520 MiB idle GPU memory per server).
+            from rpent.utils.egl import configure_egl_device
 
-        configure_egl_device(args.cuda_device)
-        import torch
+            configure_egl_device(args.cuda_device)
+        else:
+            if prev is not None:
+                logger.warning(
+                    "CUDA_VISIBLE_DEVICES=%s is set; clearing it and pinning via "
+                    "MUJOCO_EGL_DEVICE_ID + torch.cuda.set_device(--cuda-device=%s) "
+                    "instead (robosuite's CVD assertion is incompatible with EGL<->CUDA mapping)",
+                    prev,
+                    args.cuda_device,
+                )
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            from rpent.utils.egl import configure_egl_device
 
-        torch.cuda.set_device(args.cuda_device)
+            configure_egl_device(args.cuda_device)
+            import torch
+
+            torch.cuda.set_device(args.cuda_device)
 
     facade = RoboCasaEnvFacade(
         args.task_name,
