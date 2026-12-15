@@ -174,7 +174,10 @@ def build_api_model(
             kwargs["api_key"] = api_key
         return provider_cls(**kwargs)
 
-    return infer_model(model, provider_factory=_provider_factory)
+    from rpent.planner.timing import instrument_qwen_model
+
+    # RPENT_QWEN_WAIT=1 times every request of a Qwen model (rpent.planner.timing); off: unchanged.
+    return instrument_qwen_model(infer_model(model, provider_factory=_provider_factory))
 
 
 def build_planner(
@@ -209,6 +212,12 @@ def build_planner(
         api_model = retry_from_env(
             prompt_cache_from_env(build_api_model(model, base_url))
         )
+        from rpent.planner.timing import qwen_wait_enabled, set_qwen_wait_log
+
+        if (
+            qwen_wait_enabled()
+        ):  # the Qwen API-wait rule's request log (RPENT_QWEN_WAIT=1)
+            set_qwen_wait_log(Path(output_dir) / "request_clock.jsonl")
         # RPENT_CANDIDATE_SELECTION=1 (opt-in): sample several worker replies
         # and let a senior verifier choose one before tools are dispatched.
         from rpent.planner.candidate_selection import candidate_selection_from_env
@@ -226,8 +235,16 @@ def build_planner(
         from rpent.planner.escalation import escalation_from_env
 
         api_model = escalation_from_env(
-            api_model, output_dir=output_dir, reasoning_effort=reasoning_effort
+            api_model,
+            output_dir=output_dir,
+            reasoning_effort=reasoning_effort,
+            robot_name=robot_name,
         )
+        # RPENT_COERCE_TOOL_ARGS=1 also repairs leading-zero numbers that make a
+        # tool call's argument JSON invalid (worker and senior replies alike).
+        from rpent.planner.tool_args import tool_args_repair_from_env
+
+        api_model = tool_args_repair_from_env(api_model)
         api_timeout_s = planner_timeout_s
         if api_timeout_s is None:
             api_timeout_s = int(os.environ.get("CELL_TIMEOUT_S", "1200"))
