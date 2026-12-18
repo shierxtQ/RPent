@@ -67,7 +67,7 @@ def repair_json_numbers(text: str) -> str:
             out.append(char)
             i += 1
             continue
-        if char == "-" or char.isdigit():
+        if char == "-" or "0" <= char <= "9":
             j = i
             while j < n and text[j] in _NUMBER_CHARS:
                 j += 1

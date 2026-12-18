@@ -108,10 +108,15 @@ class PlanTimedModel(EscalationModel):
 _original_escalation_from_env = escalation.escalation_from_env
 
 
-def plan_timed_from_env(worker, *, output_dir, reasoning_effort):
+def plan_timed_from_env(
+    worker, *, output_dir, reasoning_effort, robot_name: str = "robotwin"
+):
     """Build the normal escalation model, then switch it to timed-only mode."""
     base_model = _original_escalation_from_env(
-        worker, output_dir=output_dir, reasoning_effort=reasoning_effort
+        worker,
+        output_dir=output_dir,
+        reasoning_effort=reasoning_effort,
+        robot_name=robot_name,
     )
     if os.environ.get("RPENT_PLAN_TIMED") != "1":
         return base_model

@@ -186,10 +186,15 @@ class BRACEEventModel(EscalationModel):
 _original_escalation_from_env = escalation.escalation_from_env
 
 
-def brace_from_env(worker, *, output_dir, reasoning_effort):
+def brace_from_env(
+    worker, *, output_dir, reasoning_effort, robot_name: str = "robotwin"
+):
     """Build the normal escalation model, then enable BRACE event triggers."""
     base_model = _original_escalation_from_env(
-        worker, output_dir=output_dir, reasoning_effort=reasoning_effort
+        worker,
+        output_dir=output_dir,
+        reasoning_effort=reasoning_effort,
+        robot_name=robot_name,
     )
     if os.environ.get("RPENT_BRACE") != "1":
         return base_model

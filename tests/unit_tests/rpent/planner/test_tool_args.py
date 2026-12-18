@@ -76,12 +76,14 @@ def test_wrapper_repairs_invalid_arguments_and_leaves_valid_ones() -> None:
     assert response.parts[2].args == '{"x": 0.007}'
 
 
-def test_unrepairable_arguments_are_left_for_the_normal_retry() -> None:
-    broken = ToolCallPart("move_to", '{"x": 00.1,', "c1")
+@pytest.mark.timeout(3)
+@pytest.mark.parametrize("raw", ['{"x": 00.1,', '{"x": １２}', '{"x": -٣}'])
+def test_unrepairable_arguments_are_left_for_the_normal_retry(raw: str) -> None:
+    broken = ToolCallPart("move_to", raw, "c1")
 
     response = _request(ToolArgsRepairModel(_respond(broken)))
 
-    assert response.parts[0].args == '{"x": 00.1,'
+    assert response.parts[0].args == raw
 
 
 def test_repair_follows_the_coerce_flag(monkeypatch: pytest.MonkeyPatch) -> None:
